@@ -1,5 +1,6 @@
 siitool
 siitool.1
+build/
 *.o
 *.log
 *~

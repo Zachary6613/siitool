@@ -8,8 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <libxml/parser.h>
-#include <libxml/tree.h>
+#include "libxml/parser.h"
+#include "libxml/tree.h"
 
 #define Char2xmlChar(s)   ((xmlChar *)s)
 

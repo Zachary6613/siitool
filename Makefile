@@ -24,14 +24,19 @@ else
 endif
 endif
 
-# add libxml specific flags
-CFLAGS += `xml2-config --cflags`
-LDFLAGS += `xml2-config --libs`
+# directories
+SRC_DIR = src
+INC_DIR = include
+BUILD_DIR = build
+
+# bundled libxml static library
+CFLAGS += -I$(INC_DIR)
 
 H2MFLAGS = --help-option "-h" --version-option "-v" --no-discard-stderr --no-info
 
 TARGET = siitool
-OBJECTS = main.o sii.o esi.o esifile.o crc8.o
+SRCS = $(wildcard $(SRC_DIR)/*.c)
+OBJECTS = $(patsubst $(SRC_DIR)/%.c, $(BUILD_DIR)/%.o, $(SRCS))
 
 DESTDIR = /usr/local/bin
 ifeq (Darwin, $(PLATTFORM))
@@ -45,15 +50,36 @@ VERSION = $(shell git describe --always)
 
 CFLAGS += -DVERSION=\"$(VERSION)\"
 
-%.o: %.c
-	$(CC) $(CFLAGS) -c -o $@ $^
+# Detect cross-compilation for Windows
+ifdef CROSS_WIN
+  CC = $(CROSS_WIN)-gcc
+  LD = $(CROSS_WIN)-gcc
+  TARGET = siitool.exe
+  LDFLAGS += $(BUILD_DIR)/libxml2.lib -lws2_32
+  CFLAGS += -D_WIN32
+else
+  LDFLAGS += $(BUILD_DIR)/libxml2.a -lm
+endif
 
-all: $(TARGET)
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+all: $(BUILD_DIR)/libxml2.a $(TARGET)
 
 man: $(TARGET).1
 
+# copy the correct static library based on platform
+$(BUILD_DIR)/libxml2.a: $(INC_DIR)/libxml/libxml2.a
+	cp $< $@
+
+$(BUILD_DIR)/libxml2.lib: $(INC_DIR)/libxml/libxml2.lib
+	cp $< $@
+
 $(TARGET): $(OBJECTS)
 	$(LD) -o $@ $^ $(LDFLAGS)
+
+$(BUILD_DIR):
+	mkdir -p $@
 
 $(TARGET).1: $(TARGET) misc/mansections.txt
 	help2man -o $@ $(H2MFLAGS) -i misc/mansections.txt ./${TARGET}
@@ -88,13 +114,13 @@ uninstall:
 	rm -f $(MANPATH)/$(TARGET).1
 
 clean:
-	rm -f $(TARGET) $(OBJECTS)
+	rm -f $(TARGET) $(OBJECTS) $(BUILD_DIR)/libxml2.a $(BUILD_DIR)/libxml2.lib
 
 cleanall: clean
 	rm -f $(TARGET).1
 
 lint:
-	clang --analyze `xml2-config --cflags` main.c sii.c esi.c esifile.c
+	clang --analyze -I$(INC_DIR) $(SRC_DIR)/main.c $(SRC_DIR)/sii.c $(SRC_DIR)/esi.c $(SRC_DIR)/esifile.c
 
 tarball:
 	git archive --format=tar --prefix="$(TARGET)-$(VERSION)/" HEAD | gzip > $(TARGET)-$(VERSION).tar.gz
