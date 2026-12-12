@@ -58,6 +58,7 @@ enum eInputFileType {
 
 //static int g_print_offsets = 0;
 static int g_print_content = 0;
+static int g_print_dictionary = 0;
 static unsigned int g_add_pdo_mapping = 0;
 static unsigned int g_add_dc_section = 0;
 
@@ -152,16 +153,44 @@ static enum eInputFileType file_type(const char *filename, unsigned char *buffer
 
 static void printhelp(const char *prog)
 {
-	printf("Usage: %s [-h] [-v] [-p] [-o outfile] [filename]\n", prog);
+	printf("Usage: %s [-h] [-v] [-p] [-D] [-o outfile] [filename]\n", prog);
 	printf("  -h         print this help and exit\n");
 	printf("  -v         print version an exit\n");
 	printf("  -m         write pdo mapping to SII file\n");
 	printf("  -c         write DC configuration to SII file\n");
 	printf("  -o <name>  write output to file <name>\n");
 	printf("  -p         print content human readable\n");
+	printf("  -D         print the CoE object dictionary (ESI only)\n");
 	printf("  -d <num>   select device number <num>, default <num> = 0\n");
 	printf("  filename   path to eeprom file, if missing read from stdin\n");
 	printf("\nRecognized file types: SII and ESI/XML.\n");
+}
+
+/* Print the CoE object dictionary in a human readable table. */
+static void print_dictionary(const EsiDict *dict)
+{
+	size_t count = esi_dict_count(dict);
+
+	printf("CoE object dictionary: %zu entries\n", count);
+	printf("%-6s %-4s %-40s %-16s %-6s %-6s %s\n",
+	       "Index", "Sub", "Name", "Type", "Bits", "Access", "Default");
+	printf("------------------------------------------------------------"
+	       "------------------------------------------------------------\n");
+
+	for (size_t i = 0; i < count; i++) {
+		const struct _esi_dict_entry *e = esi_dict_entry(dict, i);
+		if (e == NULL)
+			continue;
+
+		printf("0x%04X %-4u %-40s %-16s %-6u %-6s %s\n",
+		       e->index,
+		       e->subindex,
+		       e->name ? e->name : "",
+		       e->type ? e->type : "",
+		       e->bit_size,
+		       e->access ? e->access : "",
+		       e->default_data ? e->default_data : "");
+	}
 }
 
 static unsigned char * read_input(FILE *f, unsigned char *bufptr, size_t *size)
@@ -201,6 +230,20 @@ static int parse_xml_input(const unsigned char *buffer, size_t length, unsigned 
 {
 	EsiData *esi = esi_init_string(buffer, length);
 	//esi_print_xml(esi);
+
+	if (g_print_dictionary) {
+		EsiDict *dict = esi_parse_dictionary(esi, (int)device);
+		if (dict == NULL) {
+			fprintf(stderr, "Error, no CoE object dictionary found in ESI file\n");
+			esi_release(esi);
+			return -1;
+		}
+
+		print_dictionary(dict);
+		esi_dict_release(dict);
+		esi_release(esi);
+		return 0;
+	}
 
 	int include_pdo_strings = g_add_pdo_mapping || g_print_content;
 	if (esi_parse(esi, device, include_pdo_strings)) {
@@ -281,12 +324,15 @@ int main(int argc, char *argv[])
 				memmove(output, argv[i], strlen(argv[i])+1);
 			} else if (argv[i][1] == 'p') {
 				g_print_content = 1;
+			} else if (argv[i][1] == 'D') {
+				g_print_dictionary = 1;
 			} else if (argv[i][1] == 'm') {
 				g_add_pdo_mapping = 1;
 			} else if (argv[i][1] == 'c') {
 				g_add_dc_section = 1;
 			} else if (argv[i][1] == 'd') {
-				sscanf(argv[i+1], "%d", &device);
+				i++;
+				sscanf(argv[i], "%d", &device);
 			} else if (argv[i][1] == '\0') { /* read from stdin (default) */
 				filename = NULL;
 			} else {
@@ -344,6 +390,11 @@ int main(int argc, char *argv[])
 #if DEBUG == 1
 		printf("Processing SII/EEPROM file\n");
 #endif
+		if (g_print_dictionary) {
+			fprintf(stderr, "Error, -D (object dictionary) requires an ESI/XML input file\n");
+			ret = -1;
+			goto finish;
+		}
 		ret = parse_sii_input(eeprom, output);
 		break;
 

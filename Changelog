@@ -1,3 +1,9 @@
+v2.4:
+- Add CoE object dictionary parsing for ESI files (`esi_parse_dictionary()`).
+  RECORD / ARRAY objects are expanded into one entry per sub-index.
+- Add commandline parameter `-D` to print the object dictionary.
+- Fix `-d` not skipping its value argument.
+
 v2.3:
 - Fix Github issue #17: wrong parsing of hexdec value.
 - Fix Github issue #18: incomplete parsing of xs:boolean types.

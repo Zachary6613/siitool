@@ -6,6 +6,7 @@
 #include "crc8.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "libxml/parser.h"
@@ -1091,4 +1092,413 @@ void esi_print_sii(EsiData *esi)
 SiiInfo *esi_get_sii(EsiData *esi)
 {
 	return esi->sii;
+}
+
+/* ------------------------------------------------------------------ */
+/* CoE object dictionary                                              */
+/* ------------------------------------------------------------------ */
+
+/* Portable strdup (strict C99 does not guarantee it). */
+static char *esi_strdup(const char *s)
+{
+	if (s == NULL)
+		return NULL;
+
+	size_t len = strlen(s) + 1;
+	char *copy = malloc(len);
+	if (copy != NULL)
+		memcpy(copy, s, len);
+	return copy;
+}
+
+/* Read the text content of a child element, NULL when absent/empty. */
+static char *node_text(xmlNode *parent, const char *name)
+{
+	if (parent == NULL)
+		return NULL;
+
+	for (xmlNode *cur = parent->children; cur; cur = cur->next) {
+		if (cur->type != XML_ELEMENT_NODE)
+			continue;
+		if (xmlStrcmp(cur->name, Char2xmlChar(name)) != 0)
+			continue;
+		if (cur->children == NULL || cur->children->content == NULL)
+			return NULL;
+		return esi_strdup((const char *)cur->children->content);
+	}
+
+	return NULL;
+}
+
+/* Read the text content of a child element into a caller supplied buffer. */
+static int node_text_into(xmlNode *parent, const char *name, char *buf, size_t len)
+{
+	char *text = node_text(parent, name);
+	if (text == NULL)
+		return 0;
+
+	strncpy(buf, text, len - 1);
+	buf[len - 1] = '\0';
+	free(text);
+	return 1;
+}
+
+/* Find a direct child element by name. */
+static xmlNode *child_node(xmlNode *parent, const char *name)
+{
+	if (parent == NULL)
+		return NULL;
+
+	for (xmlNode *cur = parent->children; cur; cur = cur->next) {
+		if (cur->type == XML_ELEMENT_NODE &&
+		    xmlStrcmp(cur->name, Char2xmlChar(name)) == 0)
+			return cur;
+	}
+
+	return NULL;
+}
+
+/* Parse "#x1000" or "4096" into a number. */
+static uint32_t parse_index_value(const char *text)
+{
+	uint32_t value = 0;
+	if (text == NULL)
+		return 0;
+	scan_hex_dec(text, &value);
+	return value;
+}
+
+/* Look up a <DataType> definition by name inside <DataTypes>. */
+static xmlNode *find_datatype(xmlNode *datatypes, const char *name)
+{
+	if (datatypes == NULL || name == NULL)
+		return NULL;
+
+	for (xmlNode *cur = datatypes->children; cur; cur = cur->next) {
+		if (cur->type != XML_ELEMENT_NODE)
+			continue;
+		if (xmlStrcmp(cur->name, Char2xmlChar("DataType")) != 0)
+			continue;
+
+		char *dtname = node_text(cur, "Name");
+		if (dtname == NULL)
+			continue;
+
+		int match = (strcmp(dtname, name) == 0);
+		free(dtname);
+		if (match)
+			return cur;
+	}
+
+	return NULL;
+}
+
+/* Grow the entry array, returns 1 on success. */
+static int dict_grow(EsiDict *dict)
+{
+	if (dict->count < dict->cap)
+		return 1;
+
+	size_t cap = dict->cap ? dict->cap * 2 : 64;
+	struct _esi_dict_entry *entries =
+		realloc(dict->entries, cap * sizeof(struct _esi_dict_entry));
+	if (entries == NULL)
+		return 0;
+
+	dict->entries = entries;
+	dict->cap = cap;
+	return 1;
+}
+
+/* Append one entry, taking ownership of the strings. */
+static int dict_add(EsiDict *dict, uint16_t index, uint8_t subindex,
+		    char *name, char *type, uint32_t bit_size,
+		    char *access, char *default_data)
+{
+	if (!dict_grow(dict)) {
+		free(name);
+		free(type);
+		free(access);
+		free(default_data);
+		return 0;
+	}
+
+	struct _esi_dict_entry *e = &dict->entries[dict->count++];
+	e->index = index;
+	e->subindex = subindex;
+	e->name = name;
+	e->type = type;
+	e->bit_size = bit_size;
+	e->access = access;
+	e->default_data = default_data;
+	return 1;
+}
+
+/* Read <Flags><Access> of a node. */
+static char *node_access(xmlNode *node)
+{
+	xmlNode *flags = child_node(node, "Flags");
+	if (flags == NULL)
+		return NULL;
+	return node_text(flags, "Access");
+}
+
+/* Read the default value of the n-th <Info><SubItem> of an object. */
+static char *object_subitem_default(xmlNode *info, uint8_t subindex)
+{
+	if (info == NULL)
+		return NULL;
+
+	uint8_t pos = 0;
+	for (xmlNode *isub = info->children; isub; isub = isub->next) {
+		if (isub->type != XML_ELEMENT_NODE)
+			continue;
+		if (xmlStrcmp(isub->name, Char2xmlChar("SubItem")) != 0)
+			continue;
+		if (pos == subindex) {
+			xmlNode *iinfo = child_node(isub, "Info");
+			if (iinfo != NULL)
+				return node_text(iinfo, "DefaultData");
+			return NULL;
+		}
+		pos++;
+	}
+
+	return NULL;
+}
+
+/* Read the name of the n-th <Info><SubItem> of an object. */
+static char *object_subitem_name(xmlNode *info, uint8_t subindex)
+{
+	if (info == NULL)
+		return NULL;
+
+	uint8_t pos = 0;
+	for (xmlNode *isub = info->children; isub; isub = isub->next) {
+		if (isub->type != XML_ELEMENT_NODE)
+			continue;
+		if (xmlStrcmp(isub->name, Char2xmlChar("SubItem")) != 0)
+			continue;
+		if (pos == subindex)
+			return node_text(isub, "Name");
+		pos++;
+	}
+
+	return NULL;
+}
+
+/*
+ * Expand a complex object (RECORD / ARRAY) using its <DataType> definition.
+ * The <Info><SubItem> list of the object only carries names and defaults,
+ * the type / bit size / access come from the matching <DataType>.
+ *
+ * Array members (a <SubItem> whose type has <ArrayInfo>) are expanded into
+ * one entry per element, so the resulting list is flat.
+ */
+static void dict_add_complex(EsiDict *dict, xmlNode *object, xmlNode *datatypes,
+			     uint16_t index, const char *type_name)
+{
+	xmlNode *dt = find_datatype(datatypes, type_name);
+	if (dt == NULL) {
+		/* No definition available, keep the object as a single entry. */
+		char *name = node_text(object, "Name");
+		char *type = esi_strdup(type_name);
+		char *access = node_access(object);
+		char *def = NULL;
+		xmlNode *info = child_node(object, "Info");
+		if (info != NULL)
+			def = node_text(info, "DefaultData");
+		dict_add(dict, index, 0, name, type, 0, access, def);
+		return;
+	}
+
+	xmlNode *info = child_node(object, "Info");
+	char *object_access = node_access(object);
+
+	/* Walk the <SubItem> definitions of the data type. */
+	uint8_t auto_sub = 0;
+	for (xmlNode *sub = dt->children; sub; sub = sub->next) {
+		if (sub->type != XML_ELEMENT_NODE)
+			continue;
+		if (xmlStrcmp(sub->name, Char2xmlChar("SubItem")) != 0)
+			continue;
+
+		/* SubIdx is optional; fall back to the running counter. */
+		char idxbuf[32] = {0};
+		uint8_t subindex = auto_sub;
+		if (node_text_into(sub, "SubIdx", idxbuf, sizeof(idxbuf)))
+			subindex = (uint8_t)atoi(idxbuf);
+
+		char *type = node_text(sub, "Type");
+		char *access = node_access(sub);
+		if (access == NULL && object_access != NULL)
+			access = esi_strdup(object_access);
+
+		uint32_t bit_size = 0;
+		char sizebuf[32] = {0};
+		if (node_text_into(sub, "BitSize", sizebuf, sizeof(sizebuf)))
+			bit_size = (uint32_t)strtoul(sizebuf, NULL, 10);
+
+		/* Is this member an array? */
+		xmlNode *arr = (type != NULL) ? find_datatype(datatypes, type) : NULL;
+		xmlNode *array_info = (arr != NULL) ? child_node(arr, "ArrayInfo") : NULL;
+
+		if (array_info != NULL) {
+			/* Expand the array into one entry per element. */
+			char *base_type = node_text(arr, "BaseType");
+			uint32_t base_bits = bit_size;
+			char basebuf[32] = {0};
+			if (node_text_into(arr, "BitSize", basebuf, sizeof(basebuf)))
+				base_bits = (uint32_t)strtoul(basebuf, NULL, 10);
+
+			int elements = 1;
+			char nbuf[32] = {0};
+			if (node_text_into(array_info, "Elements", nbuf, sizeof(nbuf)))
+				elements = atoi(nbuf);
+			if (elements < 0)
+				elements = 0;
+
+			for (int k = 0; k < elements; k++) {
+				uint8_t si = (uint8_t)(subindex + k);
+				char *ename = object_subitem_name(info, si);
+				if (ename == NULL) {
+					ename = malloc(32);
+					if (ename != NULL)
+						snprintf(ename, 32, "SubIndex %03u", si);
+				}
+				char *edef = object_subitem_default(info, si);
+				dict_add(dict, index, si, ename,
+					 esi_strdup(base_type ? base_type : "UDINT"),
+					 base_bits,
+					 access ? esi_strdup(access) : NULL, edef);
+			}
+
+			free(base_type);
+			free(type);
+			free(access);
+			auto_sub = (uint8_t)(subindex + elements);
+			continue;
+		}
+
+		char *name = object_subitem_name(info, subindex);
+		if (name == NULL)
+			name = node_text(sub, "Name");
+		char *def = object_subitem_default(info, subindex);
+
+		dict_add(dict, index, subindex, name, type, bit_size, access, def);
+		auto_sub = (uint8_t)(subindex + 1);
+	}
+
+	free(object_access);
+}
+
+EsiDict *esi_parse_dictionary(EsiData *esi, int device_number)
+{
+	if (esi == NULL || esi->doc == NULL)
+		return NULL;
+
+	xmlNode *root = xmlDocGetRootElement(esi->doc);
+	xmlNode *device = search_device(root, device_number);
+	if (device == NULL)
+		return NULL;
+
+	xmlNode *dictionary = child_node(device, "Dictionary");
+	if (dictionary == NULL) {
+		/* ETG.2000 puts the dictionary below <Profile>. */
+		xmlNode *profile = child_node(device, "Profile");
+		if (profile != NULL)
+			dictionary = child_node(profile, "Dictionary");
+	}
+	if (dictionary == NULL)
+		return NULL;
+
+	xmlNode *datatypes = child_node(dictionary, "DataTypes");
+	xmlNode *objects = child_node(dictionary, "Objects");
+	if (objects == NULL)
+		return NULL;
+
+	EsiDict *dict = calloc(1, sizeof(EsiDict));
+	if (dict == NULL)
+		return NULL;
+
+	for (xmlNode *obj = objects->children; obj; obj = obj->next) {
+		if (obj->type != XML_ELEMENT_NODE)
+			continue;
+		if (xmlStrcmp(obj->name, Char2xmlChar("Object")) != 0)
+			continue;
+
+		char idxbuf[32] = {0};
+		if (!node_text_into(obj, "Index", idxbuf, sizeof(idxbuf)))
+			continue;
+		uint16_t index = (uint16_t)(parse_index_value(idxbuf) & 0xffff);
+
+		char *type_name = node_text(obj, "Type");
+		if (type_name == NULL)
+			continue;
+
+		/* A type defined in <DataTypes> with <SubItem> children is complex. */
+		xmlNode *dt = find_datatype(datatypes, type_name);
+		int complex = 0;
+		if (dt != NULL) {
+			for (xmlNode *c = dt->children; c; c = c->next) {
+				if (c->type == XML_ELEMENT_NODE &&
+				    xmlStrcmp(c->name, Char2xmlChar("SubItem")) == 0) {
+					complex = 1;
+					break;
+				}
+			}
+		}
+
+		if (complex) {
+			dict_add_complex(dict, obj, datatypes, index, type_name);
+		} else {
+			char *name = node_text(obj, "Name");
+			char *access = node_access(obj);
+
+			uint32_t bit_size = 0;
+			char sizebuf[32] = {0};
+			if (node_text_into(obj, "BitSize", sizebuf, sizeof(sizebuf)))
+				bit_size = (uint32_t)strtoul(sizebuf, NULL, 10);
+
+			char *def = NULL;
+			xmlNode *info = child_node(obj, "Info");
+			if (info != NULL)
+				def = node_text(info, "DefaultData");
+
+			dict_add(dict, index, 0, name, esi_strdup(type_name), bit_size,
+				 access, def);
+		}
+
+		free(type_name);
+	}
+
+	return dict;
+}
+
+void esi_dict_release(EsiDict *dict)
+{
+	if (dict == NULL)
+		return;
+
+	for (size_t i = 0; i < dict->count; i++) {
+		free(dict->entries[i].name);
+		free(dict->entries[i].type);
+		free(dict->entries[i].access);
+		free(dict->entries[i].default_data);
+	}
+
+	free(dict->entries);
+	free(dict);
+}
+
+size_t esi_dict_count(const EsiDict *dict)
+{
+	return dict ? dict->count : 0;
+}
+
+const struct _esi_dict_entry *esi_dict_entry(const EsiDict *dict, size_t i)
+{
+	if (dict == NULL || i >= dict->count)
+		return NULL;
+	return &dict->entries[i];
 }
